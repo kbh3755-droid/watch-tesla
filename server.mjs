@@ -242,6 +242,9 @@ async function fetchCompactStatus(token) {
     targetTemp: cl.driver_temp_setting != null ? Math.round(cl.driver_temp_setting * 2) / 2 : 22,
     climateOn: Boolean(cl.is_climate_on),
     defrostOn: Number(cl.defrost_mode || 0) > 0,
+    seatHeat: Number(cl.seat_heater_left ?? 0),
+    seatCool: Number(cl.seat_fan_front_left ?? 0),
+    wheelHeat: Boolean(cl.steering_wheel_heater),
     locked: Boolean(vs.locked),
     sentryOn: Boolean(vs.sentry_mode)
   }
@@ -261,6 +264,22 @@ const COMMAND_MAP = {
   },
   defrost_on: { cmd: 'set_preconditioning_max', body: () => ({ on: true, manual_override: true }) },
   defrost_off: { cmd: 'set_preconditioning_max', body: () => ({ on: false, manual_override: true }) },
+  seat_heat: {
+    cmd: 'remote_seat_heater_request',
+    body: (reqBody) => ({
+      seat_position: Number(reqBody.seat ?? 0),
+      level: Math.max(0, Math.min(3, Number(reqBody.level ?? 0)))
+    })
+  },
+  seat_cool: {
+    cmd: 'remote_seat_cooler_request',
+    body: (reqBody) => ({
+      seat_position: Number(reqBody.seat ?? 1),
+      seat_cooler_level: Math.max(1, Math.min(4, Number(reqBody.level ?? 0) + 1))
+    })
+  },
+  wheel_heat_on: { cmd: 'remote_steering_wheel_heater_request', body: () => ({ on: true }) },
+  wheel_heat_off: { cmd: 'remote_steering_wheel_heater_request', body: () => ({ on: false }) },
   trunk: { cmd: 'actuate_trunk', body: () => ({ which_trunk: 'rear' }) },
   frunk: { cmd: 'actuate_trunk', body: () => ({ which_trunk: 'front' }) },
   sentry_on: { cmd: 'set_sentry_mode', body: () => ({ on: true }) },
