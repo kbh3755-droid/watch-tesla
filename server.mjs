@@ -482,34 +482,43 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, asleep: false, address: '위치 정보 없음' })
       }
 
-      // 1. Reliable Korean Reverse Geocode (BigDataCloud primary -> Nominatim road detail)
-      let address = `${lat.toFixed(5)}, ${lon.toFixed(5)}`
+      // 1. Clean Korean Address (Nominatim road address first; BigDataCloud fallback if unavailable - never mixed!)
+      let address = ''
       try {
-        const bdc = await httpsRequest(
-          `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=ko`,
-          { method: 'GET', headers: { 'User-Agent': 'WatchTeslaBridge/1.4' } }
+        const geo = await httpsRequest(
+          `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=18&accept-language=ko`,
+          { method: 'GET', headers: { 'User-Agent': 'WatchTeslaApp/1.4 (watch-tesla.onrender.com)' } }
         )
-        const g = bdc.data || {}
-        const admins = Array.isArray(g.localityInfo?.administrative) ? g.localityInfo.administrative : []
-        const gu = admins.find((x) => x.name && (x.name.endsWith('구') || x.name.endsWith('군') || x.name.endsWith('시')) && x.name !== g.principalSubdivision)?.name || ''
+        const a = geo.data?.address || {}
+        const si = a.city || a.province || a.state || ''
+        const gu = a.borough || a.county || a.city_district || ''
+        const road = [a.road, a.house_number].filter(Boolean).join(' ')
+        const dong = a.quarter || a.suburb || a.neighbourhood || a.village || ''
         const parts = []
-        for (const p of [g.principalSubdivision, g.city, gu, g.locality]) {
+        for (const p of [si, gu, road || dong]) {
           if (p && !parts.includes(p)) parts.push(p)
         }
         if (parts.length > 0) address = parts.join(' ')
       } catch {}
 
-      try {
-        const geo = await httpsRequest(
-          `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=17&accept-language=ko`,
-          { method: 'GET', headers: { 'User-Agent': 'WatchTeslaApp/1.4 (watch-tesla.onrender.com)' } }
-        )
-        const a = geo.data?.address || {}
-        const road = [a.road, a.house_number].filter(Boolean).join(' ')
-        if (road && !address.includes(road)) {
-          address = address.includes(',') ? [a.city || a.province, a.borough || a.county, a.quarter || a.suburb, road].filter(Boolean).join(' ') : `${address} ${road}`
-        }
-      } catch {}
+      if (!address) {
+        try {
+          const bdc = await httpsRequest(
+            `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=ko`,
+            { method: 'GET', headers: { 'User-Agent': 'WatchTeslaBridge/1.4' } }
+          )
+          const g = bdc.data || {}
+          const admins = Array.isArray(g.localityInfo?.administrative) ? g.localityInfo.administrative : []
+          const gu = admins.find((x) => x.name && (x.name.endsWith('구') || x.name.endsWith('군')) && x.name !== g.principalSubdivision)?.name || ''
+          const parts = []
+          for (const p of [g.principalSubdivision, g.city, gu, g.locality]) {
+            if (p && !parts.includes(p)) parts.push(p)
+          }
+          if (parts.length > 0) address = parts.join(' ')
+        } catch {}
+      }
+
+      if (!address) address = `${lat.toFixed(5)}, ${lon.toFixed(5)}`
 
       // 2. Build 2x2 tile grid (512x512) so car is ALWAYS near center!
       const reqZ = Number(u.searchParams.get('z') || 16)
