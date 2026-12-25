@@ -1,9 +1,9 @@
-# Stage 1: Build Tesla's official Vehicle Command HTTP Proxy (required for 2026 Model Y Juniper)
 FROM golang:1.23-alpine AS proxy-builder
 RUN apk add --no-cache git
-RUN go install github.com/teslamotors/vehicle-command/cmd/tesla-http-proxy@latest
+RUN git clone --depth 1 https://github.com/teslamotors/vehicle-command.git /src \
+  && cd /src \
+  && go build -o /go/bin/tesla-http-proxy ./cmd/tesla-http-proxy
 
-# Stage 2: Lightweight Node.js + tesla-http-proxy runtime (works on Render/Koyeb/Fly Free tier)
 FROM node:20-alpine
 RUN apk add --no-cache openssl ca-certificates
 WORKDIR /app
