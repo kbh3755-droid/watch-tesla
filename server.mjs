@@ -572,6 +572,20 @@ const server = http.createServer(async (req, res) => {
         const reason = cmdRes.data?.response?.reason || cmdRes.data?.error || `HTTP ${cmdRes.status}`
         return sendJson(res, 200, { ok: false, error: String(reason) })
       }
+
+      // When turning on climate in cold weather, Tesla auto-preconditioning turns on
+      // seat & steering wheel heaters automatically. Turn them off in background so
+      // only cabin HVAC runs unless the user explicitly enables heaters.
+      if (action === 'climate_on') {
+        setTimeout(() => {
+          Promise.allSettled([
+            teslaSignedCommand(vin, 'remote_seat_heater_request', token, { seat_position: 0, level: 0 }),
+            teslaSignedCommand(vin, 'remote_seat_heater_request', token, { seat_position: 1, level: 0 }),
+            teslaSignedCommand(vin, 'remote_steering_wheel_heater_request', token, { on: false })
+          ]).catch(() => {})
+        }, 1500)
+      }
+
       return sendJson(res, 200, { ok: true, action })
     }
 
