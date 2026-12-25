@@ -214,21 +214,20 @@ async function fetchCompactStatus(token) {
     }
   }
 
-  const endpoints = encodeURIComponent('charge_state;climate_state;vehicle_state;location_data')
+  const endpoints = encodeURIComponent('charge_state;climate_state;vehicle_state')
   const detail = await teslaFleetGet(`/api/1/vehicles/${vin}/vehicle_data?endpoints=${endpoints}`, token)
   const d = detail.data?.response
   if (!d) {
-    return { ok: true, asleep: true, state: 'asleep', carName, vin: vin.slice(-6) }
+    if (detail.status === 408) {
+      return { ok: true, asleep: true, state: 'asleep', carName, vin: vin.slice(-6) }
+    }
+    throw new Error(`차량 데이터 오류 (${detail.status}): ${JSON.stringify(detail.data || {}).slice(0, 80)}`)
   }
 
   const cs = d.charge_state || {}
   const cl = d.climate_state || {}
   const vs = d.vehicle_state || {}
-  const ds = d.drive_state || {}
   const miles = Number(cs.battery_range || 0)
-
-  const lat = ds.latitude != null ? Number(ds.latitude) : null
-  const lon = ds.longitude != null ? Number(ds.longitude) : null
 
   return {
     ok: true,
@@ -254,9 +253,7 @@ async function fetchCompactStatus(token) {
     seatCoolRight: Number(cl.seat_fan_front_right ?? 0),
     wheelHeat: Boolean(cl.steering_wheel_heater),
     locked: Boolean(vs.locked),
-    sentryOn: Boolean(vs.sentry_mode),
-    lat,
-    lon
+    sentryOn: Boolean(vs.sentry_mode)
   }
 }
 
@@ -392,7 +389,7 @@ const server = http.createServer(async (req, res) => {
     if (path === '/auth/login') {
       const base = getBaseUrl(req)
       const redirectUri = `${base}/auth/callback`
-      const scope = 'openid offline_access vehicle_device_data vehicle_cmds vehicle_charging_cmds'
+      const scope = 'openid offline_access vehicle_device_data vehicle_location vehicle_cmds vehicle_charging_cmds'
       const authUrl =
         `https://auth.tesla.com/oauth2/v3/authorize?` +
         new URLSearchParams({
@@ -468,14 +465,25 @@ const server = http.createServer(async (req, res) => {
     if (path === '/api/location' && req.method === 'GET') {
       if (!checkWatchAuth(req, res)) return
       const token = await getAccessToken()
-      const st = await fetchCompactStatus(token)
-      if (st.asleep || st.lat == null || st.lon == null) {
-        return sendJson(res, 200, { ok: true, asleep: st.asleep, lat: st.lat, lon: st.lon, address: st.asleep ? '차량이 수면 중입니다 (깨우기 필요)' : '위치 정보 없음' })
+      const vin = await resolveVin(token)
+      const summary = await teslaFleetGet(`/api/1/vehicles/${vin}`, token)
+      if (summary.data?.response?.state !== 'online') {
+        return sendJson(res, 200, { ok: true, asleep: true, address: '차량이 수면 중입니다 (깨우기 필요)' })
       }
-      let address = `${st.lat.toFixed(5)}, ${st.lon.toFixed(5)}`
+      const locRes = await teslaFleetGet(`/api/1/vehicles/${vin}/vehicle_data?endpoints=location_data`, token)
+      if (locRes.status === 403 || locRes.status === 401) {
+        return sendJson(res, 200, { ok: true, asleep: false, address: '위치 권한 필요 (서버에서 2번 테슬라 재로그인)' })
+      }
+      const ds = locRes.data?.response?.drive_state || {}
+      const lat = ds.latitude != null ? Number(ds.latitude) : null
+      const lon = ds.longitude != null ? Number(ds.longitude) : null
+      if (lat == null || lon == null) {
+        return sendJson(res, 200, { ok: true, asleep: false, address: '위치 정보 없음' })
+      }
+      let address = `${lat.toFixed(5)}, ${lon.toFixed(5)}`
       try {
         const geo = await httpsRequest(
-          `https://nominatim.openstreetmap.org/reverse?format=json&lat=${st.lat}&lon=${st.lon}&zoom=17&accept-language=ko`,
+          `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=17&accept-language=ko`,
           { method: 'GET', headers: { 'User-Agent': 'WatchTeslaBridge/1.3' } }
         )
         const a = geo.data?.address || {}
@@ -486,8 +494,8 @@ const server = http.createServer(async (req, res) => {
 
       const zoom = 16
       const n = Math.pow(2, zoom)
-      const xFloat = ((st.lon + 180) / 360) * n
-      const latRad = (st.lat * Math.PI) / 180
+      const xFloat = ((lon + 180) / 360) * n
+      const latRad = (lat * Math.PI) / 180
       const yFloat = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n
       const tileX = Math.floor(xFloat)
       const tileY = Math.floor(yFloat)
@@ -496,7 +504,7 @@ const server = http.createServer(async (req, res) => {
       const base = getBaseUrl(req)
       const mapUrl = `${base}/api/map.png?z=${zoom}&x=${tileX}&y=${tileY}&s=${encodeURIComponent(WATCH_SECRET)}`
 
-      return sendJson(res, 200, { ok: true, asleep: false, lat: st.lat, lon: st.lon, address, mapUrl, pinX, pinY })
+      return sendJson(res, 200, { ok: true, asleep: false, lat, lon, address, mapUrl, pinX, pinY })
     }
 
     // Watch API: Static Map Tile Proxy (OSM 256x256 PNG)
