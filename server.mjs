@@ -214,7 +214,7 @@ async function fetchCompactStatus(token) {
     }
   }
 
-  const endpoints = encodeURIComponent('charge_state;climate_state;vehicle_state')
+  const endpoints = encodeURIComponent('charge_state;climate_state;vehicle_state;location_data')
   const detail = await teslaFleetGet(`/api/1/vehicles/${vin}/vehicle_data?endpoints=${endpoints}`, token)
   const d = detail.data?.response
   if (!d) {
@@ -224,7 +224,11 @@ async function fetchCompactStatus(token) {
   const cs = d.charge_state || {}
   const cl = d.climate_state || {}
   const vs = d.vehicle_state || {}
+  const ds = d.drive_state || {}
   const miles = Number(cs.battery_range || 0)
+
+  const lat = ds.latitude != null ? Number(ds.latitude) : null
+  const lon = ds.longitude != null ? Number(ds.longitude) : null
 
   return {
     ok: true,
@@ -242,11 +246,17 @@ async function fetchCompactStatus(token) {
     targetTemp: cl.driver_temp_setting != null ? Math.round(cl.driver_temp_setting * 2) / 2 : 22,
     climateOn: Boolean(cl.is_climate_on),
     defrostOn: Number(cl.defrost_mode || 0) > 0,
+    bioweaponOn: Boolean(cl.bioweapon_mode),
+    climateKeeper: cl.climate_keeper_mode || 'off',
     seatHeat: Number(cl.seat_heater_left ?? 0),
+    seatHeatRight: Number(cl.seat_heater_right ?? 0),
     seatCool: Number(cl.seat_fan_front_left ?? 0),
+    seatCoolRight: Number(cl.seat_fan_front_right ?? 0),
     wheelHeat: Boolean(cl.steering_wheel_heater),
     locked: Boolean(vs.locked),
-    sentryOn: Boolean(vs.sentry_mode)
+    sentryOn: Boolean(vs.sentry_mode),
+    lat,
+    lon
   }
 }
 
@@ -280,6 +290,20 @@ const COMMAND_MAP = {
   },
   wheel_heat_on: { cmd: 'remote_steering_wheel_heater_request', body: () => ({ on: true }) },
   wheel_heat_off: { cmd: 'remote_steering_wheel_heater_request', body: () => ({ on: false }) },
+  bioweapon_on: { cmd: 'set_bioweapon_mode', body: () => ({ on: true, manual_override: true }) },
+  bioweapon_off: { cmd: 'set_bioweapon_mode', body: () => ({ on: false, manual_override: true }) },
+  climate_keeper: {
+    cmd: 'set_climate_keeper_mode',
+    body: (reqBody) => ({ climate_keeper_mode: Number(reqBody.mode ?? 0) })
+  },
+  window_vent: { cmd: 'window_control', body: () => ({ command: 'vent', lat: 0, lon: 0 }) },
+  window_close: { cmd: 'window_control', body: () => ({ command: 'close', lat: 0, lon: 0 }) },
+  charge_limit: {
+    cmd: 'set_charge_limit',
+    body: (reqBody) => ({ percent: Math.max(50, Math.min(100, Number(reqBody.percent || 80))) })
+  },
+  charge_start: { cmd: 'charge_start', body: () => ({}) },
+  charge_stop: { cmd: 'charge_stop', body: () => ({}) },
   trunk: { cmd: 'actuate_trunk', body: () => ({ which_trunk: 'rear' }) },
   frunk: { cmd: 'actuate_trunk', body: () => ({ which_trunk: 'front' }) },
   sentry_on: { cmd: 'set_sentry_mode', body: () => ({ on: true }) },
@@ -438,6 +462,66 @@ const server = http.createServer(async (req, res) => {
       const token = await getAccessToken()
       const st = await fetchCompactStatus(token)
       return sendJson(res, 200, st)
+    }
+
+    // Watch API: Reverse Geocode + Map Tile Info
+    if (path === '/api/location' && req.method === 'GET') {
+      if (!checkWatchAuth(req, res)) return
+      const token = await getAccessToken()
+      const st = await fetchCompactStatus(token)
+      if (st.asleep || st.lat == null || st.lon == null) {
+        return sendJson(res, 200, { ok: true, asleep: st.asleep, lat: st.lat, lon: st.lon, address: st.asleep ? '차량이 수면 중입니다 (깨우기 필요)' : '위치 정보 없음' })
+      }
+      let address = `${st.lat.toFixed(5)}, ${st.lon.toFixed(5)}`
+      try {
+        const geo = await httpsRequest(
+          `https://nominatim.openstreetmap.org/reverse?format=json&lat=${st.lat}&lon=${st.lon}&zoom=17&accept-language=ko`,
+          { method: 'GET', headers: { 'User-Agent': 'WatchTeslaBridge/1.3' } }
+        )
+        const a = geo.data?.address || {}
+        const parts = [a.province || a.city || a.state, a.borough || a.county || a.city_district, a.quarter || a.suburb || a.neighbourhood || a.village, a.road, a.house_number].filter(Boolean)
+        if (parts.length > 0) address = parts.join(' ')
+        else if (geo.data?.display_name) address = String(geo.data.display_name).split(',').slice(0, 3).join(' ')
+      } catch {}
+
+      const zoom = 16
+      const n = Math.pow(2, zoom)
+      const xFloat = ((st.lon + 180) / 360) * n
+      const latRad = (st.lat * Math.PI) / 180
+      const yFloat = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n
+      const tileX = Math.floor(xFloat)
+      const tileY = Math.floor(yFloat)
+      const pinX = Math.round((xFloat - tileX) * 340)
+      const pinY = Math.round((yFloat - tileY) * 260)
+      const base = getBaseUrl(req)
+      const mapUrl = `${base}/api/map.png?z=${zoom}&x=${tileX}&y=${tileY}&s=${encodeURIComponent(WATCH_SECRET)}`
+
+      return sendJson(res, 200, { ok: true, asleep: false, lat: st.lat, lon: st.lon, address, mapUrl, pinX, pinY })
+    }
+
+    // Watch API: Static Map Tile Proxy (OSM 256x256 PNG)
+    if (path === '/api/map.png' && req.method === 'GET') {
+      const s = (u.searchParams.get('s') || '').trim()
+      if (WATCH_SECRET && s !== WATCH_SECRET) {
+        res.writeHead(401)
+        return res.end('Unauthorized')
+      }
+      const z = Number(u.searchParams.get('z') || 16)
+      const x = Number(u.searchParams.get('x') || 0)
+      const y = Number(u.searchParams.get('y') || 0)
+      const tileUrl = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`
+      const tileReq = https.get(tileUrl, { headers: { 'User-Agent': 'WatchTeslaBridge/1.3' } }, (tileRes) => {
+        res.writeHead(tileRes.statusCode || 200, {
+          'Content-Type': 'image/png',
+          'Cache-Control': 'public, max-age=3600'
+        })
+        tileRes.pipe(res)
+      })
+      tileReq.on('error', () => {
+        res.writeHead(502)
+        res.end('Map error')
+      })
+      return
     }
 
     // Watch API: Wake Up
