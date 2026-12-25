@@ -396,6 +396,7 @@ const server = http.createServer(async (req, res) => {
           client_id: TESLA_CLIENT_ID,
           locale: 'ko-KR',
           prompt: 'login',
+          prompt_missing_scopes: 'true',
           redirect_uri: redirectUri,
           response_type: 'code',
           scope,
@@ -461,7 +462,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, st)
     }
 
-    // Watch API: Reverse Geocode + Map Tile Info
+    // Watch API: Reverse Geocode (Korean) + 2x2 Centered Map Tiles
     if (path === '/api/location' && req.method === 'GET') {
       if (!checkWatchAuth(req, res)) return
       const token = await getAccessToken()
@@ -480,31 +481,64 @@ const server = http.createServer(async (req, res) => {
       if (lat == null || lon == null) {
         return sendJson(res, 200, { ok: true, asleep: false, address: '위치 정보 없음' })
       }
+
+      // 1. Reliable Korean Reverse Geocode (BigDataCloud primary -> Nominatim road detail)
       let address = `${lat.toFixed(5)}, ${lon.toFixed(5)}`
+      try {
+        const bdc = await httpsRequest(
+          `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=ko`,
+          { method: 'GET', headers: { 'User-Agent': 'WatchTeslaBridge/1.4' } }
+        )
+        const g = bdc.data || {}
+        const admins = Array.isArray(g.localityInfo?.administrative) ? g.localityInfo.administrative : []
+        const gu = admins.find((x) => x.name && (x.name.endsWith('구') || x.name.endsWith('군') || x.name.endsWith('시')) && x.name !== g.principalSubdivision)?.name || ''
+        const parts = []
+        for (const p of [g.principalSubdivision, g.city, gu, g.locality]) {
+          if (p && !parts.includes(p)) parts.push(p)
+        }
+        if (parts.length > 0) address = parts.join(' ')
+      } catch {}
+
       try {
         const geo = await httpsRequest(
           `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=17&accept-language=ko`,
-          { method: 'GET', headers: { 'User-Agent': 'WatchTeslaBridge/1.3' } }
+          { method: 'GET', headers: { 'User-Agent': 'WatchTeslaApp/1.4 (watch-tesla.onrender.com)' } }
         )
         const a = geo.data?.address || {}
-        const parts = [a.province || a.city || a.state, a.borough || a.county || a.city_district, a.quarter || a.suburb || a.neighbourhood || a.village, a.road, a.house_number].filter(Boolean)
-        if (parts.length > 0) address = parts.join(' ')
-        else if (geo.data?.display_name) address = String(geo.data.display_name).split(',').slice(0, 3).join(' ')
+        const road = [a.road, a.house_number].filter(Boolean).join(' ')
+        if (road && !address.includes(road)) {
+          address = address.includes(',') ? [a.city || a.province, a.borough || a.county, a.quarter || a.suburb, road].filter(Boolean).join(' ') : `${address} ${road}`
+        }
       } catch {}
 
-      const zoom = 16
+      // 2. Build 2x2 tile grid (512x512) so car is ALWAYS near center!
+      const reqZ = Number(u.searchParams.get('z') || 16)
+      const zoom = Math.max(14, Math.min(18, isNaN(reqZ) ? 16 : reqZ))
       const n = Math.pow(2, zoom)
       const xFloat = ((lon + 180) / 360) * n
       const latRad = (lat * Math.PI) / 180
       const yFloat = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n
       const tileX = Math.floor(xFloat)
       const tileY = Math.floor(yFloat)
-      const pinX = Math.round((xFloat - tileX) * 340)
-      const pinY = Math.round((yFloat - tileY) * 260)
-      const base = getBaseUrl(req)
-      const mapUrl = `${base}/api/map.png?z=${zoom}&x=${tileX}&y=${tileY}&s=${encodeURIComponent(WATCH_SECRET)}`
+      const fracX = xFloat - tileX
+      const fracY = yFloat - tileY
+      // Pick top-left tile so car lands in the middle 256x256 of the 512x512 canvas
+      const startX = fracX < 0.5 ? tileX - 1 : tileX
+      const startY = fracY < 0.5 ? tileY - 1 : tileY
+      const pinX = Math.round((xFloat - startX) * 256)
+      const pinY = Math.round((yFloat - startY) * 256)
 
-      return sendJson(res, 200, { ok: true, asleep: false, lat, lon, address, mapUrl, pinX, pinY })
+      const base = getBaseUrl(req)
+      const sParam = encodeURIComponent(WATCH_SECRET)
+      const mk = (tx, ty) => `${base}/api/map.png?z=${zoom}&x=${tx}&y=${ty}&s=${sParam}`
+      const tiles = [
+        mk(startX, startY),
+        mk(startX + 1, startY),
+        mk(startX, startY + 1),
+        mk(startX + 1, startY + 1)
+      ]
+
+      return sendJson(res, 200, { ok: true, asleep: false, lat, lon, zoom, address, tiles, pinX, pinY })
     }
 
     // Watch API: Static Map Tile Proxy (OSM 256x256 PNG)
